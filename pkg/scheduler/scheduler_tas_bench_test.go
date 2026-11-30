@@ -26,17 +26,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
+	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
+	"sigs.k8s.io/kueue/pkg/features"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/util/routine"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -45,7 +51,8 @@ import (
 )
 
 func BenchmarkSchedulerTAS(b *testing.B) {
-	cases := map[string]struct {
+	cases := []struct {
+		name string
 		// nodes is the total number of nodes in the simulated cluster.
 		nodes int
 		// nodeGroups is the number of node groups (e.g. racks or zones) the nodes are divided into.
@@ -58,17 +65,78 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 		requestedNodeFractionPercent int
 		// numResources is the number of resources per node (CPU, Memory, plus mock custom resources).
 		numResources int
+		// deepWAS enables SchedulerLibraryDeepIntegration.
+		deepWAS bool
+		// pendingPreemptors is the number of pending high-priority workloads queued in the same cycle.
+		pendingPreemptors int
+		// crossCycleVictims is the number of admitted workloads marked as evicted by preemption from an earlier cycle.
+		crossCycleVictims int
 	}{
-		"nodes=1000/nodeGroups=8/pods=200/res=30": {
+		{
+			name:                         "nodes=1000/nodeGroups=8/pods=200/res=4/mode=classic",
 			nodes:                        1000,
 			nodeGroups:                   8,
 			requestedPods:                200,
 			requestedNodeFractionPercent: 50,
-			numResources:                 30,
+			numResources:                 4,
+			pendingPreemptors:            1,
+		},
+		{
+			name:                         "nodes=1000/nodeGroups=8/pods=200/res=4/mode=deepwas",
+			nodes:                        1000,
+			nodeGroups:                   8,
+			requestedPods:                200,
+			requestedNodeFractionPercent: 50,
+			numResources:                 4,
+			deepWAS:                      true,
+			pendingPreemptors:            1,
+		},
+		{
+			name:                         "nodes=2048/nodeGroups=8/pods=200/res=4/mode=classic",
+			nodes:                        2048,
+			nodeGroups:                   8,
+			requestedPods:                200,
+			requestedNodeFractionPercent: 50,
+			numResources:                 4,
+			pendingPreemptors:            1,
+		},
+		{
+			name:                         "nodes=2048/nodeGroups=8/pods=200/res=4/mode=deepwas",
+			nodes:                        2048,
+			nodeGroups:                   8,
+			requestedPods:                200,
+			requestedNodeFractionPercent: 50,
+			numResources:                 4,
+			deepWAS:                      true,
+			pendingPreemptors:            1,
+		},
+		{
+			name:                         "nodes=2048/nodeGroups=8/pods=200/res=4/mode=deepwas-in-cycle-cv",
+			nodes:                        2048,
+			nodeGroups:                   8,
+			requestedPods:                200,
+			requestedNodeFractionPercent: 50,
+			numResources:                 4,
+			deepWAS:                      true,
+			pendingPreemptors:            2,
+		},
+		{
+			name:                         "nodes=2048/nodeGroups=8/pods=200/res=4/mode=deepwas-cross-cycle-cv",
+			nodes:                        2048,
+			nodeGroups:                   8,
+			requestedPods:                200,
+			requestedNodeFractionPercent: 50,
+			numResources:                 4,
+			deepWAS:                      true,
+			pendingPreemptors:            1,
+			crossCycleVictims:            20,
 		},
 	}
-	for name, tc := range cases {
-		b.Run(name, func(b *testing.B) {
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			features.SetFeatureGateDuringTest(b, kubefeatures.GenericWorkload, tc.deepWAS)
+			features.SetFeatureGateDuringTest(b, features.SchedulerLibraryIntegration, tc.deepWAS)
+			features.SetFeatureGateDuringTest(b, features.SchedulerLibraryDeepIntegration, tc.deepWAS)
 			numNodes := tc.nodes
 			numNodeGroups := tc.nodeGroups
 			numRequestedPods := tc.requestedPods
@@ -183,8 +251,17 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 				wlIdx++
 			}
 
-			// Create a pending workload that requires a fraction of a node's capacity.
-			// Since the cluster is full, scheduling this workload will trigger preemption.
+			for i := 0; i < tc.crossCycleVictims && i < len(workloads); i++ {
+				workloads[i].Status.Conditions = append(workloads[i].Status.Conditions, metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionTrue,
+					Reason:             kueue.WorkloadEvictedByPreemption,
+					LastTransitionTime: metav1.NewTime(now),
+				})
+			}
+
+			// Create pending workloads that require a fraction of a node's capacity.
+			// Since the cluster is full, scheduling them will trigger preemption.
 			requestedCPU := int64(10 * requestedNodeFractionPercent / 100)
 			requestedRAM := int64(100 * requestedNodeFractionPercent / 100)
 
@@ -198,12 +275,20 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 				psReq.Request(corev1.ResourceName(fmt.Sprintf("example.com/res-%d", r)), requestedCPUStr)
 			}
 
-			requestedWl := utiltestingapi.MakeWorkload("requested-wl", "default").
-				UID("requested-wl").
-				Queue("tas-main").
-				Priority(int32(wlIdx)).
-				PodSets(*psReq.Obj()).
-				Obj()
+			requestedWls := make([]*kueue.Workload, tc.pendingPreemptors)
+			for i := range tc.pendingPreemptors {
+				qName := "tas-main"
+				if i > 0 {
+					qName = fmt.Sprintf("tas-main-%d", i+1)
+				}
+				name := fmt.Sprintf("requested-wl-%d", i)
+				requestedWls[i] = utiltestingapi.MakeWorkload(name, "default").
+					UID(types.UID(name)).
+					Queue(kueue.LocalQueueName(qName)).
+					Priority(int32(wlIdx + tc.pendingPreemptors - i)).
+					PodSets(*psReq.Obj()).
+					Obj()
+			}
 
 			tasTopology := utiltestingapi.MakeTopology("tas-topology").
 				Levels("cloud.com/topology-block", corev1.LabelHostname).
@@ -220,16 +305,27 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 				fq.Resource(corev1.ResourceName(fmt.Sprintf("example.com/res-%d", r)), "100000")
 			}
 
-			cq := utiltestingapi.MakeClusterQueue("tas-main").
-				Preemption(kueue.ClusterQueuePreemption{
-					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
-				}).
-				ResourceGroup(*fq.Obj()).
-				Obj()
-
-			lq := utiltestingapi.MakeLocalQueue("tas-main", "default").
-				ClusterQueue("tas-main").
-				Obj()
+			cqs := make([]kueue.ClusterQueue, tc.pendingPreemptors)
+			lqs := make([]kueue.LocalQueue, tc.pendingPreemptors)
+			for i := range tc.pendingPreemptors {
+				qName := "tas-main"
+				if i > 0 {
+					qName = fmt.Sprintf("tas-main-%d", i+1)
+				}
+				cqBuilder := utiltestingapi.MakeClusterQueue(qName).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					ResourceGroup(*fq.Obj())
+				if tc.pendingPreemptors > 1 {
+					cqBuilder.Cohort("tas-cohort")
+				}
+				cqs[i] = *cqBuilder.Obj()
+				lqs[i] = *utiltestingapi.MakeLocalQueue(qName, "default").
+					ClusterQueue(qName).
+					Obj()
+			}
 
 			objs := []client.Object{
 				utiltesting.MakeNamespaceWrapper("default").Obj(),
@@ -240,6 +336,14 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 			}
 
 			ctx, log := utiltesting.ContextWithLog(b)
+			var cacheOpts []schdcache.Option
+			if tc.deepWAS {
+				simulatorFactory, err := was.NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
+				if err != nil {
+					b.Fatalf("NewWASSimulatorFactory: %v", err)
+				}
+				cacheOpts = append(cacheOpts, schdcache.WithSimulatorFactory(simulatorFactory))
+			}
 
 			for b.Loop() {
 				b.StopTimer()
@@ -247,8 +351,8 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 					WithObjects(objs...).
 					WithLists(
 						&kueue.WorkloadList{Items: workloads},
-						&kueue.LocalQueueList{Items: []kueue.LocalQueue{*lq}},
-						&kueue.ClusterQueueList{Items: []kueue.ClusterQueue{*cq}},
+						&kueue.LocalQueueList{Items: lqs},
+						&kueue.ClusterQueueList{Items: cqs},
 					).
 					WithStatusSubresource(&kueue.Workload{}).
 					WithInterceptorFuncs(interceptor.Funcs{
@@ -258,20 +362,22 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 					})
 				cl := cb.Build()
 				recorder := &utiltesting.EventRecorder{}
-				cqCache := schdcache.New(cl)
+				cqCache := schdcache.New(cl, cacheOpts...)
 				expStore := preemptexpectations.New()
 				qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithPreemptionExpectations(expStore))
 
 				cqCache.AddOrUpdateTopology(log, tasTopology)
 				cqCache.AddOrUpdateResourceFlavor(log, tasFlavor)
-				if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
-					b.Fatalf("Failed to add ClusterQueue to cqCache: %v", err)
-				}
-				if err := qManager.AddClusterQueue(ctx, cq); err != nil {
-					b.Fatalf("Failed to add ClusterQueue to qManager: %v", err)
-				}
-				if err := qManager.AddLocalQueue(ctx, lq); err != nil {
-					b.Fatalf("Failed to add LocalQueue to qManager: %v", err)
+				for i := range cqs {
+					if err := cqCache.AddClusterQueue(ctx, &cqs[i]); err != nil {
+						b.Fatalf("Failed to add ClusterQueue %s to cqCache: %v", cqs[i].Name, err)
+					}
+					if err := qManager.AddClusterQueue(ctx, &cqs[i]); err != nil {
+						b.Fatalf("Failed to add ClusterQueue %s to qManager: %v", cqs[i].Name, err)
+					}
+					if err := qManager.AddLocalQueue(ctx, &lqs[i]); err != nil {
+						b.Fatalf("Failed to add LocalQueue %s to qManager: %v", lqs[i].Name, err)
+					}
 				}
 
 				for i := range nodes {
@@ -291,8 +397,10 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 					func() { wg.Done() },
 				))
 
-				if err := qManager.AddOrUpdateWorkload(ctx, log, requestedWl); err != nil {
-					b.Fatalf("Failed to add requested workload to qManager: %v", err)
+				for _, rWl := range requestedWls {
+					if err := qManager.AddOrUpdateWorkload(ctx, log, rWl); err != nil {
+						b.Fatalf("Failed to add requested workload %s to qManager: %v", rWl.Name, err)
+					}
 				}
 
 				b.StartTimer()
@@ -315,7 +423,6 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 				if preemptees.Len() == 0 {
 					b.Fatal("Expected at least one preemptee to be recorded, but found none")
 				}
-				b.Logf("[BENCH-DEBUG] Preempted workloads: %v", sets.List(preemptees))
 				b.StartTimer()
 			}
 		})
