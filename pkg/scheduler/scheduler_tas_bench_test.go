@@ -71,6 +71,8 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 		pendingPreemptors int
 		// crossCycleVictims is the number of admitted workloads marked as evicted by preemption from an earlier cycle.
 		crossCycleVictims int
+		// measureSecondCycle runs Cycle 1 un-timed to trigger preemption, then times Cycle 2 where those victims are CVs.
+		measureSecondCycle bool
 	}{
 		{
 			name:                         "nodes=1000/nodeGroups=8/pods=200/res=4/mode=classic",
@@ -130,6 +132,17 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 			deepWAS:                      true,
 			pendingPreemptors:            1,
 			crossCycleVictims:            20,
+		},
+		{
+			name:                         "nodes=2048/nodeGroups=8/pods=200/res=4/mode=deepwas-cross-cycle-cv-upper",
+			nodes:                        2048,
+			nodeGroups:                   8,
+			requestedPods:                200,
+			requestedNodeFractionPercent: 50,
+			numResources:                 4,
+			deepWAS:                      true,
+			pendingPreemptors:            1,
+			measureSecondCycle:           true,
 		},
 	}
 	for _, tc := range cases {
@@ -403,25 +416,54 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 					}
 				}
 
+				if tc.measureSecondCycle {
+					scheduler.schedule(ctx)
+					wg.Wait()
+					cycle1Preempted := false
+					for _, event := range recorder.RecordedEvents {
+						if event.Reason == "Preempted" {
+							cycle1Preempted = true
+							break
+						}
+					}
+					if !cycle1Preempted {
+						b.Fatal("Expected Cycle 1 to record at least one preemptee, but found none")
+					}
+					recorder.RecordedEvents = nil
+					for _, rWl := range requestedWls {
+						if err := qManager.AddOrUpdateWorkload(ctx, log, rWl); err != nil {
+							b.Fatalf("Failed to re-queue requested workload %s for Cycle 2: %v", rWl.Name, err)
+						}
+					}
+				}
+
 				b.StartTimer()
 				scheduler.schedule(ctx)
 				b.StopTimer()
 
 				wg.Wait()
 
-				preemptees := sets.New[int]()
-				for _, event := range recorder.RecordedEvents {
-					if event.Reason == "Preempted" {
-						parts := strings.Split(event.Key.String(), "-")
-						idx, err := strconv.Atoi(parts[len(parts)-1])
-						if err != nil {
-							b.Fatalf("Failed to parse workload index from event key %q: %v", event.Key.String(), err)
+				if tc.measureSecondCycle {
+					for _, event := range recorder.RecordedEvents {
+						if event.Reason == "Preempted" {
+							b.Fatalf("Expected Cycle 2 to get DeferredFit without new preemptions, but preempted %q", event.Key.String())
 						}
-						preemptees.Insert(idx)
 					}
-				}
-				if preemptees.Len() == 0 {
-					b.Fatal("Expected at least one preemptee to be recorded, but found none")
+				} else {
+					preemptees := sets.New[int]()
+					for _, event := range recorder.RecordedEvents {
+						if event.Reason == "Preempted" {
+							parts := strings.Split(event.Key.String(), "-")
+							idx, err := strconv.Atoi(parts[len(parts)-1])
+							if err != nil {
+								b.Fatalf("Failed to parse workload index from event key %q: %v", event.Key.String(), err)
+							}
+							preemptees.Insert(idx)
+						}
+					}
+					if preemptees.Len() == 0 {
+						b.Fatal("Expected at least one preemptee to be recorded, but found none")
+					}
 				}
 				b.StartTimer()
 			}
