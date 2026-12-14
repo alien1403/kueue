@@ -5,8 +5,9 @@
 #
 # Uses only DeepWAS-supported TAS constraints ("required" and "balanced" with sliceSize).
 # Sized so both Classic and DeepWAS fill ~94% of the 2,048-node cluster (~480 fill workloads,
-# ~17s admission time under DeepWAS) well before low-priority workloads finish (45s runtime),
-# ensuring real multi-cycle preemption, cohort reclamation, committed victims, and BookWorkload.
+# ~41-43s admission time under DeepWAS) well before preemption waves arrive (+60s/+70s) and
+# before low-priority workloads finish (180s runtime), ensuring comparable saturation and
+# multi-cycle preemption, cohort reclamation, committed victims, and BookWorkload.
 
 topology:
   name: "default-topology"
@@ -47,14 +48,14 @@ cohorts:
         creationIntervalMs: 80
         workloads:
         - className: small-required-rack
-          runtimeMs: 45000
+          runtimeMs: 180000
           priority: 50
           request: "32"
           podCount: 8
           tasConstraint: "required"
           tasLevel: "cloud.provider.com/topology-rack"
         - className: small-balanced-rack
-          runtimeMs: 45000
+          runtimeMs: 180000
           priority: 50
           request: "32"
           podCount: 8
@@ -63,9 +64,9 @@ cohorts:
           sliceSize: 4
 
       # Medium-priority preemption wave: 8 pods x 48 CPU = 384 CPU each (75% of node/pod).
-      # Arrives at +22s once both Classic and DeepWAS have filled the 2,048-node cluster.
+      # Arrives at +60s once both Classic and DeepWAS have filled the 2,048-node cluster.
       - count: 10
-        initialDelayMs: 22000
+        initialDelayMs: 60000
         creationIntervalMs: 250
         workloads:
         - className: medium-required-rack
@@ -86,7 +87,7 @@ cohorts:
 
       # High-priority burst wave: 32 pods x 48 CPU = 1,536 CPU each (half a rack per workload).
       - count: 5
-        initialDelayMs: 28000
+        initialDelayMs: 70000
         creationIntervalMs: 500
         workloads:
         - className: large-required-rack

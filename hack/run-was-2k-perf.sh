@@ -135,7 +135,7 @@ run_e2e() {
       --qps=500 --burst=1000 --timeout=20m \
       --enableTAS=true ${extra} \
       --withCPUProfile=true \
-      --cpuProfileStartDelay=68s --cpuProfileDuration=30s --cpuProfileCount=1 \
+      --cpuProfileStartDelay="${PERF_CPU_PROFILE_START_DELAY:-105s}" --cpuProfileDuration=30s --cpuProfileCount=1 \
       --withMemProfile=true \
       --withLogs=true --logToFile=true --withLogsLevel=3 \
       --metricsScrapeInterval=1s
